@@ -1,0 +1,15 @@
+[package]
+name = "zegit"
+version = "0.1.0"
+edition = "2021"
+description = "A minimal Git client GUI built with GPUI"
+license = "GPL-3.0"
+repository = "https://github.com/tom/zegit"
+
+[dependencies]
+async-channel = "2"
+# Wayland backend disabled: WSLg's Wayland compositor reports an unsupported
+# global version to GPUI (panics with `UnsupportedVersion`). Using only the
+# X11 backend, which WSLg supports.
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "x11", "windows-manifest"] }
+notify = "8"
