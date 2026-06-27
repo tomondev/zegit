@@ -1,11 +1,16 @@
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Application, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, SharedString, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Application, AsyncApp, Bounds, ClickEvent, Context, Div, Entity, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, PathPromptOptions, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -237,9 +242,9 @@ impl Zegit {
         self.run_git_then_refresh("Pull", &["pull"], cx);
     }
 
-    /// Run a git subcommand in the repo off the UI thread, then refresh the
-    /// pending-file list (a pull can change the working tree). The outcome is
-    /// shown in the status bar.
+    /// Run a remote git subcommand (push/pull) off the UI thread, then refresh
+    /// the pending-file list. An SSH key passphrase prompt, if any, is surfaced
+    /// in the UI via an askpass bridge. The outcome is shown in the status bar.
     fn run_git_then_refresh(
         &mut self,
         label: &'static str,
@@ -251,14 +256,52 @@ impl Zegit {
         };
         self.status = None;
 
+        // Stand up the askpass bridge; on any failure, git just runs without it
+        // (an SSH passphrase prompt would then fail rather than appear).
+        let askpass = setup_askpass();
+        let incoming = askpass.as_ref().map(|a| a.incoming.clone());
+        let shutdown = askpass.as_ref().map(|a| a.shutdown.clone());
+        let git_env = askpass.as_ref().map(|a| (a.sock_path.clone(), a.exe.clone()));
+        let cleanup_sock = askpass.as_ref().map(|a| a.sock_path.clone());
+
         cx.spawn(async move |this, cx| {
+            // While git runs, service passphrase prompts by opening an input window.
+            let prompt_task = incoming.map(|incoming| {
+                let this = this.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    while let Ok((prompt, reply)) = incoming.recv().await {
+                        let reply_for_window = reply.clone();
+                        let opened = this.update(cx, move |this, cx| {
+                            this.prompt_passphrase(prompt.into(), reply_for_window, cx);
+                        });
+                        if opened.is_err() {
+                            break;
+                        }
+                    }
+                })
+            });
+
             let result = cx
                 .background_executor()
                 .spawn({
                     let path = path.clone();
-                    async move { run_git(&path, args) }
+                    async move {
+                        match git_env {
+                            Some((sock, exe)) => run_git_remote(&path, args, &sock, &exe),
+                            None => run_git(&path, args),
+                        }
+                    }
                 })
                 .await;
+
+            // Tear down the bridge.
+            if let Some(shutdown) = shutdown {
+                shutdown.store(true, Ordering::Relaxed);
+            }
+            drop(prompt_task);
+            if let Some(sock) = cleanup_sock {
+                let _ = std::fs::remove_file(sock);
+            }
 
             let pending = cx
                 .background_executor()
@@ -282,6 +325,35 @@ impl Zegit {
             .ok();
         })
         .detach();
+    }
+
+    /// Open a window prompting for an SSH key passphrase. The typed value (or
+    /// `None` if cancelled) is sent back over `reply` to the askpass helper.
+    fn prompt_passphrase(
+        &mut self,
+        prompt: SharedString,
+        reply: async_channel::Sender<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = Bounds::centered(None, size(px(480.), px(200.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("SSH passphrase".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        if let Err(err) = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| Passphrase::new(prompt, reply, window, cx))
+        }) {
+            // `reply` was moved into the (failed) builder and dropped; the helper
+            // sees the closed channel as a cancel.
+            eprintln!("zegit: could not open passphrase window: {err}");
+            return;
+        }
+        cx.activate(true);
     }
 
     /// Close the current folder, returning to the initial empty state. Dropping
@@ -455,6 +527,138 @@ fn run_git(path: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// A pending SSH passphrase request: the prompt ssh wants shown, and a channel
+/// to deliver the user's answer (`None` = cancelled).
+type AskpassRequest = (String, async_channel::Sender<Option<String>>);
+
+/// A live askpass bridge: a unix socket our binary (re-invoked as `SSH_ASKPASS`)
+/// connects to, plus the channel that forwards prompts to the UI.
+struct Askpass {
+    sock_path: PathBuf,
+    /// Path to our own binary, used as the `SSH_ASKPASS` helper.
+    exe: PathBuf,
+    incoming: async_channel::Receiver<AskpassRequest>,
+    shutdown: Arc<AtomicBool>,
+}
+
+/// Run a remote git subcommand with the SSH askpass bridge wired in so a key
+/// passphrase prompt is routed to the UI. `SSH_ASKPASS_REQUIRE=force` makes ssh
+/// use the helper regardless of any controlling terminal (OpenSSH >= 8.4).
+fn run_git_remote(path: &Path, args: &[&str], sock_path: &Path, askpass: &Path) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .env("SSH_ASKPASS", askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .env("ZEGIT_ASKPASS_SOCK", sock_path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| err.to_string())?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+/// Create the askpass bridge: bind a unix socket and spawn a thread that serves
+/// passphrase requests from the askpass helper. Returns `None` if setup fails.
+fn setup_askpass() -> Option<Askpass> {
+    let exe = std::env::current_exe().ok()?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let sock_path =
+        std::env::temp_dir().join(format!("zegit-askpass-{}-{unique}.sock", std::process::id()));
+
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).ok()?;
+
+    let (req_tx, req_rx) = async_channel::unbounded::<AskpassRequest>();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    thread::spawn({
+        let shutdown = shutdown.clone();
+        move || serve_askpass_thread(listener, req_tx, shutdown)
+    });
+
+    Some(Askpass { sock_path, exe, incoming: req_rx, shutdown })
+}
+
+/// Accept connections from the askpass helper, forward each prompt to the UI,
+/// and write back the answer. Runs until `shutdown` is set.
+fn serve_askpass_thread(
+    listener: UnixListener,
+    requests: async_channel::Sender<AskpassRequest>,
+    shutdown: Arc<AtomicBool>,
+) {
+    listener.set_nonblocking(true).ok();
+    loop {
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                stream.set_nonblocking(false).ok();
+                let prompt = {
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_err() {
+                        continue;
+                    }
+                    line.trim_end().to_string()
+                };
+
+                let (reply_tx, reply_rx) = async_channel::bounded::<Option<String>>(1);
+                if requests.send_blocking((prompt, reply_tx)).is_err() {
+                    break; // UI side is gone
+                }
+                let answer = reply_rx.recv_blocking().ok().flatten();
+
+                let response = match answer {
+                    Some(passphrase) => format!("O{passphrase}\n"),
+                    None => "C\n".to_string(),
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+            Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// `SSH_ASKPASS` entry point: our binary, re-invoked by ssh. Connects to the
+/// app's socket, relays the prompt, and prints the passphrase on stdout (exit 0)
+/// or aborts (exit 1) if the user cancels.
+fn run_askpass(sock_path: &str) -> i32 {
+    let prompt = std::env::args().nth(1).unwrap_or_default();
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return 1;
+    };
+    if writeln!(stream, "{prompt}").is_err() {
+        return 1;
+    }
+
+    let mut response = String::new();
+    if BufReader::new(&stream).read_line(&mut response).is_err() {
+        return 1;
+    }
+    match response.trim_end_matches('\n').strip_prefix('O') {
+        Some(passphrase) => {
+            print!("{passphrase}");
+            std::io::stdout().flush().ok();
+            0
+        }
+        None => 1, // cancelled or malformed
+    }
+}
+
 /// Whether both `user.name` and `user.email` resolve for this repo (from any
 /// config scope: local, global, or system).
 fn has_git_identity(path: &Path) -> bool {
@@ -546,6 +750,8 @@ struct TextField {
     value: String,
     placeholder: SharedString,
     focus_handle: FocusHandle,
+    /// When set, the value is rendered as bullets (for passwords/passphrases).
+    mask: bool,
 }
 
 impl TextField {
@@ -554,7 +760,12 @@ impl TextField {
             value: String::new(),
             placeholder: placeholder.into(),
             focus_handle: cx.focus_handle(),
+            mask: false,
         }
+    }
+
+    fn masked(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self { mask: true, ..Self::new(placeholder, cx) }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -604,6 +815,8 @@ impl Render for TextField {
         let focused = self.focus_handle.is_focused(window);
         let (text, color): (SharedString, _) = if self.value.is_empty() {
             (self.placeholder.clone(), rgb(0x666666))
+        } else if self.mask {
+            ("•".repeat(self.value.chars().count()).into(), rgb(0xe0e0e0))
         } else {
             (self.value.clone().into(), rgb(0xe0e0e0))
         };
@@ -709,6 +922,88 @@ impl Render for GitConfig {
     }
 }
 
+/// A separate window prompting for an SSH key passphrase during push/pull.
+struct Passphrase {
+    prompt: SharedString,
+    field: Entity<TextField>,
+    /// Channel back to the askpass helper. `Some` until an answer is sent.
+    reply: Option<async_channel::Sender<Option<String>>>,
+}
+
+impl Passphrase {
+    fn new(
+        prompt: SharedString,
+        reply: async_channel::Sender<Option<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let field = cx.new(|cx| TextField::masked("Passphrase", cx));
+        field.read(cx).focus_handle.clone().focus(window);
+        Self { prompt, field, reply: Some(reply) }
+    }
+
+    fn submit(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.field.read(cx).value.clone();
+        self.answer(Some(value));
+        window.remove_window();
+    }
+
+    fn cancel(&mut self, _: &ClickEvent, window: &mut Window, _cx: &mut Context<Self>) {
+        self.answer(None);
+        window.remove_window();
+    }
+
+    /// Deliver the answer to the helper exactly once.
+    fn answer(&mut self, value: Option<String>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.try_send(value);
+        }
+    }
+}
+
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        // Closing the window without submitting counts as a cancel, so the
+        // helper (and ssh) doesn't hang waiting for an answer.
+        self.answer(None);
+    }
+}
+
+impl Render for Passphrase {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .size_full()
+            .bg(rgb(0x1e1e1e))
+            .text_color(rgb(0xe0e0e0))
+            .child(div().text_color(rgb(0xc0c0c0)).child(self.prompt.clone()))
+            .child(self.field.clone())
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        button("Cancel", true)
+                            .id("cancel")
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x3a3a3a)))
+                            .on_click(cx.listener(Self::cancel)),
+                    )
+                    .child(
+                        button("Unlock", true)
+                            .id("unlock")
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0x3a3a3a)))
+                            .on_click(cx.listener(Self::submit)),
+                    ),
+            )
+    }
+}
+
 /// Open the git-identity configuration window for `repo`.
 fn open_identity_window(repo: PathBuf, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(440.), px(240.)), cx);
@@ -731,6 +1026,12 @@ fn open_identity_window(repo: PathBuf, cx: &mut App) {
 }
 
 fn main() {
+    // When invoked by ssh as the askpass helper (env set by `run_git_remote`),
+    // run that role and exit instead of starting the GUI.
+    if let Ok(sock_path) = std::env::var("ZEGIT_ASKPASS_SOCK") {
+        std::process::exit(run_askpass(&sock_path));
+    }
+
     Application::new().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(640.), px(480.)), cx);
         cx.open_window(
